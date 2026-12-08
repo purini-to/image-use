@@ -3225,6 +3225,10 @@ _JS_GEMINI_BASELINE = r"""(() => {
 _JS_GEMINI_STATE = r"""(() => {
   const seen = new Set(%s);
   const re = new RegExp(%s);
+  // Responses already on the page before this run's prompt (a continued
+  // conversation). When > 0, only images inside LATER responses count, so an
+  // earlier result re-rendered under a new src is never taken for the new one.
+  const baseResp = %d;
   const stop = !!document.querySelector(
     'button[aria-label*="Stop" i], button[aria-label*="停止"]');
   // Exclude images echoed inside the user's own turn: an img2img reference is
@@ -3232,15 +3236,18 @@ _JS_GEMINI_STATE = r"""(() => {
   const userSrcs = new Set();
   document.querySelectorAll('user-query img, [class*="user-query"] img')
     .forEach(i => { const s = i.currentSrc || i.src; if (s) userSrcs.add(s); });
-  const fresh = [...document.querySelectorAll('img')]
+  const resp = document.querySelectorAll('model-response');
+  const pool = baseResp > 0
+    ? [...resp].slice(baseResp).flatMap(r => [...r.querySelectorAll('img')])
+    : [...document.querySelectorAll('img')];
+  const fresh = pool
     .map(i => i.currentSrc || i.src)
     .filter(s => s && re.test(s) && !seen.has(s) && !userSrcs.has(s));
-  const resp = document.querySelectorAll('model-response');
   const last = resp[resp.length - 1];
   const t = document.body ? (document.body.innerText || '') : '';
   return JSON.stringify({
     stop, last: fresh[fresh.length - 1] || null,
-    answered: resp.length > 0,
+    answered: resp.length > baseResp,
     limited: /reached your limit|try again later|请稍后再试/i.test(t),
     atext: last ? (last.innerText || '').trim().slice(0, 240) : '',
   });
@@ -3517,15 +3524,26 @@ def _gemini_submit(ab, session, composer, text, remaining, emit) -> None:
     emit("warning: composer did not clear — the prompt may not have sent")
 
 
-def _gemini_poll(ab, session, baseline, deadline, remaining, emit) -> str:
-    """Poll until a brand-new image src is present and stable across two reads."""
-    js = _JS_GEMINI_STATE % (json.dumps(baseline), json.dumps(GEMINI_IMG_SRC_RE))
+def _gemini_poll(ab, session, baseline, deadline, remaining, emit,
+                 base_responses: int = 0, on_tick=None) -> str:
+    """Poll until a brand-new image src is present and stable across two reads.
+
+    ``base_responses`` is the number of model responses already on the page
+    (a continued conversation); ``on_tick`` runs once per poll (best-effort).
+    """
+    js = _JS_GEMINI_STATE % (json.dumps(baseline), json.dumps(GEMINI_IMG_SRC_RE),
+                             int(base_responses))
     stable = None
     idle = 0
     phase = ""
     atext = ""
     while time.monotonic() < deadline:
         time.sleep(2.0)
+        if on_tick is not None:
+            try:
+                on_tick()
+            except Exception:  # noqa: BLE001 — bookkeeping must never fail the run
+                pass
         try:
             st = _ab_eval(ab, js, session=session, timeout=min(20.0, remaining()))
         except GatewayError:
@@ -3636,12 +3654,107 @@ GEMINI_CONVERSATION_MENU_SELECTORS = (
 GEMINI_DELETE_LABELS = ("削除", "Delete", "删除")
 
 
-def _gemini_conversation_id(ab, session) -> str | None:
-    """Id of the open conversation, or None on the blank new-chat page."""
+def _gemini_path_conversation(path: Any) -> tuple[str, str] | None:
+    """(pathname, id) of a conversation page, or None for anything else. Pure."""
+    if not isinstance(path, str):
+        return None
+    m = re.fullmatch(r"((?:/u/\d{1,2})?/app/([0-9a-f]{8,64}))/?", path)
+    return (m.group(1), m.group(2)) if m else None
+
+
+def _gemini_conversation_path(ab, session) -> tuple[str, str] | None:
+    """(pathname, id) of the open conversation, or None on the new-chat page."""
     path = _ab_eval(ab, "JSON.stringify(location.pathname)", session=session,
                     timeout=20.0)
-    m = re.fullmatch(r"(?:/u/\d+)?/app/([0-9a-f]{8,})/?", str(path))
-    return m.group(1) if m else None
+    return _gemini_path_conversation(path)
+
+
+def _gemini_conversation_id(ab, session) -> str | None:
+    """Id of the open conversation, or None on the blank new-chat page."""
+    got = _gemini_conversation_path(ab, session)
+    return got[1] if got else None
+
+
+# ---- kept conversation (--gemini-state) ------------------------------------
+# A caller that wants to send a follow-up into the same conversation passes
+# --gemini-state FILE. The run then keeps its tab and conversation and records
+# {session, profile, path} in FILE as soon as the conversation exists — only a
+# conversation this run created from the blank new-chat page is ever recorded.
+# `--gemini-continue` sends the next prompt into exactly that conversation, and
+# `image-use gemini-cleanup` deletes exactly that conversation and closes the
+# tab. Nothing else is ever deleted: the id comes only from this file, which
+# only image-use writes, and the open page is re-checked before every step.
+
+def _gemini_state_write(path: str, session: str, profile: str | None,
+                        conv_path: str | None) -> None:
+    data = {"session": session, "profile": profile, "path": conv_path}
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
+
+
+def _gemini_state_read(path: str, session: str) -> JsonDict | None:
+    """The recorded state, or None if missing, malformed, or another session's.
+
+    Pure apart from reading the file. ``conversation`` is None when the run
+    never got as far as creating one.
+    """
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("session") != session:
+        return None
+    profile = data.get("profile")
+    if profile is not None and not isinstance(profile, str):
+        return None
+    raw = data.get("path")
+    if raw is None:
+        return {"session": session, "profile": profile, "path": None,
+                "conversation": None}
+    got = _gemini_path_conversation(raw)
+    if got is None:
+        return None
+    return {"session": session, "profile": profile, "path": got[0],
+            "conversation": got[1]}
+
+
+_JS_GEMINI_IMAGE_TOOL_ON = r"""(() => JSON.stringify([...document.querySelectorAll('button')]
+  .some(b => /画像の選択を解除|deselect image|取消选择图片/i.test(b.getAttribute('aria-label') || ''))))()"""
+
+
+def _gemini_open_kept(ab, session, state, remaining, emit) -> str:
+    """Bring the session's tab to the recorded conversation; return the composer.
+
+    Reuses the tab when it is already there (the image tool chip stays on), and
+    otherwise reopens the conversation by its own URL. Raises if the page that
+    ends up open is not exactly that conversation.
+    """
+    prof = state.get("profile")
+    if prof:
+        _session_profiles[session] = prof
+    want = state["conversation"]
+    try:
+        here = _gemini_conversation_id(ab, session)
+    except GatewayError:
+        here = None
+    if here != want:
+        emit("reopening the kept conversation")
+        _ab(ab, "open", "https://gemini.google.com" + state["path"], session=session,
+            timeout=min(45.0, remaining()), profile=prof)
+    composer = _gemini_wait_composer(ab, session, remaining)
+    # A reopened conversation URL first renders the new-chat shell and only then
+    # routes to the conversation, so wait for the path rather than reading it once.
+    for _ in range(20):
+        try:
+            if _gemini_conversation_id(ab, session) == want:
+                return composer
+        except GatewayError:
+            pass
+        time.sleep(1.0)
+    raise GatewayError("the kept Gemini conversation is no longer open")
 
 
 def _gemini_delete_conversation(ab, session, conv_id) -> bool:
@@ -3722,6 +3835,11 @@ def run_gemini(
 
     _warn_if_chrome_use_old(ab, emit)
 
+    state_path = getattr(args, "gemini_state", None)
+    if getattr(args, "gemini_continue", False):
+        return _run_gemini_continue(args, ab, session, state_path, deadline,
+                                    remaining, emit, refs)
+
     pl = (getattr(args, "gemini_profile", None) or args.profile or "auto").strip()
     if pl.lower() in ("relay", "off", "current"):
         candidates: list[str | None] = [None]
@@ -3740,6 +3858,7 @@ def run_gemini(
             pass
 
     chosen_composer = None
+    chosen_prof: str | None = None
     reasons: list[str] = []
     for prof in candidates:
         label = "current Chrome (relay)" if prof is None else f"profile {prof!r}"
@@ -3748,6 +3867,7 @@ def run_gemini(
             _ab(ab, "open", GEMINI_URL, session=session,
                 timeout=min(45.0, remaining()), profile=prof)
             chosen_composer = _gemini_wait_composer(ab, session, remaining)
+            chosen_prof = prof
             emit(f"using {label}")
             break
         except WebRateLimited:
@@ -3769,6 +3889,22 @@ def run_gemini(
     started_blank = False
     submitted = False
     sent = False
+    recorded = False
+    if state_path:
+        # Profile first, so `gemini-cleanup` can reach (and close) this tab even
+        # if the run dies before a conversation exists.
+        _gemini_state_write(state_path, session, chosen_prof, None)
+
+    def _record() -> None:
+        nonlocal recorded
+        if recorded or not state_path or not started_blank:
+            return
+        got = _gemini_conversation_path(ab, session)
+        if got:
+            _gemini_state_write(state_path, session, chosen_prof, got[0])
+            recorded = True
+            emit("conversation recorded")
+
     try:
         if getattr(args, "gemini_image_tool", True):
             _gemini_enable_image_tool(ab, session, remaining, emit)
@@ -3807,7 +3943,8 @@ def run_gemini(
         submitted = True
         _gemini_submit(ab, session, chosen_composer, text, remaining, emit)
         sent = True
-        src = _gemini_poll(ab, session, baseline, deadline, remaining, emit)
+        src = _gemini_poll(ab, session, baseline, deadline, remaining, emit,
+                           on_tick=_record if state_path else None)
         data, meta = _gemini_fetch(ab, session, src, remaining, emit)
         if meta.get("provenance") == "stripped":
             emit("note: the blob could not be downloaded byte-exact, so the "
@@ -3820,7 +3957,22 @@ def run_gemini(
                  "at the bottom-right")
         return data, meta
     finally:
-        keep = getattr(args, "keep_conversation", False) or args.keep_tab
+        if state_path:
+            # The caller continues this conversation and deletes it itself
+            # (`gemini-cleanup`), so keep both the conversation and the tab.
+            if submitted and not recorded:
+                try:
+                    _record()
+                except Exception:  # noqa: BLE001
+                    pass
+                if not recorded and (sent or started_blank):
+                    print("warning: the Gemini conversation was not recorded",
+                          file=sys.stderr)
+            return_kept = True
+        else:
+            return_kept = False
+        keep = (getattr(args, "keep_conversation", False) or args.keep_tab
+                or return_kept)
         if submitted and not keep:
             try:
                 conv_id = _gemini_conversation_id(ab, session)
@@ -3832,8 +3984,160 @@ def run_gemini(
             elif conv_id or sent:
                 print("warning: the Gemini conversation was not deleted",
                       file=sys.stderr)
-        if not args.keep_tab:
+        if not args.keep_tab and not return_kept:
             _close()
+
+
+def _run_gemini_continue(args, ab, session, state_path, deadline, remaining, emit,
+                         refs) -> tuple[bytes, JsonDict]:
+    """Send `args.gen_prompt` as-is into the conversation recorded in
+    ``state_path`` (same session tab) and return only the image that the NEW
+    response produces. Keeps the tab and conversation for `gemini-cleanup`.
+    """
+    if not state_path or not args.session:
+        raise GatewayError("--gemini-continue needs --gemini-state and --session")
+    state = _gemini_state_read(state_path, session)
+    if state is None or not state.get("conversation"):
+        raise GatewayError("no kept Gemini conversation to continue")
+    composer = _gemini_open_kept(ab, session, state, remaining, emit)
+    emit("continuing the kept conversation")
+    # The image tool chip normally stays on after the first image; re-open the
+    # menu only when it is gone (opening it while on could toggle it off).
+    if getattr(args, "gemini_image_tool", True):
+        try:
+            on = bool(_ab_eval(ab, _JS_GEMINI_IMAGE_TOOL_ON, session=session,
+                               timeout=min(15.0, remaining())))
+        except GatewayError:
+            on = True
+        if not on:
+            _gemini_enable_image_tool(ab, session, remaining, emit)
+    if refs:
+        paths, cleanups = [], []
+        for r in refs:
+            p, tmp = _resolve_ref_path(r)
+            paths.append(p)
+            if tmp:
+                cleanups.append(tmp)
+        try:
+            _gemini_upload_references(ab, session, paths, remaining, emit)
+        finally:
+            for c in cleanups:
+                try:
+                    os.remove(c)
+                except Exception:
+                    pass
+    baseline = _ab_eval(ab, _JS_GEMINI_BASELINE % json.dumps(GEMINI_IMG_SRC_RE),
+                        session=session, timeout=min(20.0, remaining()))
+    if not isinstance(baseline, list):
+        baseline = []
+    n_resp = _ab_eval(ab, "JSON.stringify(document.querySelectorAll('model-response').length)",
+                      session=session, timeout=min(20.0, remaining()))
+    if not isinstance(n_resp, int) or n_resp < 1:
+        raise GatewayError("the kept Gemini conversation shows no earlier response")
+    if _gemini_conversation_id(ab, session) != state["conversation"]:
+        raise GatewayError("the kept Gemini conversation is no longer open")
+    _gemini_submit(ab, session, composer, args.gen_prompt, remaining, emit)
+    src = _gemini_poll(ab, session, baseline, deadline, remaining, emit,
+                       base_responses=n_resp)
+    data, meta = _gemini_fetch(ab, session, src, remaining, emit)
+    return data, meta
+
+
+_JS_GEMINI_BUSY = r"""(() => JSON.stringify(!!document.querySelector(
+  'button[aria-label*="Stop" i], button[aria-label*="停止"]')))()"""
+
+
+def _gemini_conversation_gone(ab, session, state, remaining) -> bool:
+    """True only if reopening the recorded conversation lands on the new-chat
+    page of a signed-in Gemini (i.e. the conversation no longer exists)."""
+    try:
+        _ab(ab, "open", "https://gemini.google.com" + state["path"], session=session,
+            timeout=min(45.0, remaining()), profile=state.get("profile"))
+        _gemini_wait_composer(ab, session, remaining)
+        for _ in range(12):
+            time.sleep(1.0)
+            if _gemini_conversation_id(ab, session) == state["conversation"]:
+                return False
+        return True
+    except GatewayError:
+        return False
+
+
+def _gemini_cleanup_command(argv: list[str]) -> int:
+    """`image-use gemini-cleanup --session NAME --gemini-state FILE`
+
+    Delete the conversation a `--gemini-state` run recorded, then close that
+    session's tab. Touches nothing else: the id comes only from the state file,
+    the file must name this session, and the open page is re-checked right
+    before the confirming click. Exit 0 when nothing is left behind (deleted, or
+    no conversation was ever recorded), 3 when the conversation was not deleted.
+    """
+    p = argparse.ArgumentParser(prog="image-use gemini-cleanup")
+    p.add_argument("--session", required=True)
+    p.add_argument("--gemini-state", required=True)
+    a = p.parse_args(argv)
+    ab = _find_agent_browser()
+    if ab is None:
+        print("warning: the Gemini conversation was not deleted (no chrome-use)",
+              file=sys.stderr)
+        return 3
+    os.environ.setdefault("AGENT_BROWSER_STRICT_SELECTORS", "0")
+    session = a.session
+    exists = os.path.exists(a.gemini_state)
+    state = _gemini_state_read(a.gemini_state, session) if exists else None
+    if exists and state is None:
+        print("warning: the Gemini state file is not this session's; nothing deleted",
+              file=sys.stderr)
+        return 3
+    deadline = time.monotonic() + 300.0
+
+    def remaining() -> float:
+        return max(2.0, deadline - time.monotonic())
+
+    ok = True
+    try:
+        if state and state.get("conversation"):
+            ok = False
+            try:
+                _gemini_open_kept(ab, session, state, remaining, lambda _m: None)
+                # A run that was killed mid-generation leaves Gemini still
+                # answering; wait for that to finish before deleting.
+                for _ in range(75):
+                    try:
+                        busy = _ab_eval(ab, _JS_GEMINI_BUSY, session=session,
+                                        timeout=min(15.0, remaining()))
+                    except GatewayError:
+                        busy = False
+                    if not busy:
+                        break
+                    time.sleep(2.0)
+                ok = _gemini_delete_conversation(ab, session, state["conversation"])
+            except GatewayError:
+                ok = False
+            if not ok:
+                # The delete may have gone through without the page moving off
+                # the conversation in time: confirm by reopening it. Gemini sends
+                # an unknown conversation back to the new-chat page.
+                ok = _gemini_conversation_gone(ab, session, state, remaining)
+            if ok:
+                print("conversation deleted", file=sys.stderr)
+            else:
+                print("warning: the Gemini conversation was not deleted",
+                      file=sys.stderr)
+    finally:
+        if state is not None or not exists:
+            if state and state.get("profile"):
+                _session_profiles[session] = state["profile"]
+            try:
+                _ab(ab, "close", session=session, timeout=15.0)
+            except Exception:
+                pass
+        if ok:
+            try:
+                os.remove(a.gemini_state)
+            except OSError:
+                pass
+    return 0 if ok else 3
 
 
 # ---------- agy backend (Antigravity CLI, headless) ----------
@@ -4647,6 +4951,10 @@ def _dispatch(
     # input_image part. So refs ride the normal backend selection below — auto
     # still prefers web (spares Codex-usage), exactly like text-to-image.
 
+    if ((getattr(args, "gemini_state", None) or getattr(args, "gemini_continue", False))
+            and (args.backend != "gemini" or not getattr(args, "session", None))):
+        sys.exit("--gemini-state / --gemini-continue need --backend gemini and --session")
+
     if args.backend == "codex":
         return run_codex(args, progress, stall_timeout, start, refs=refs)
 
@@ -4768,6 +5076,8 @@ _REF_EXT_BY_MIME = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp
 # resolved set is ordered character-first; anything past the cap is dropped with
 # a logged warning (never silently truncated).
 REF_ATTACH_CAP = 4
+# The Gemini web composer takes 10 files per message.
+GEMINI_REF_ATTACH_CAP = 10
 
 
 def _valid_style_name(name: str) -> bool:
@@ -5475,7 +5785,7 @@ def _update_check_disabled() -> bool:
 def _should_check_for_update(argv: list[str]) -> bool:
     """The daily check runs for every invocation except `upgrade`/`update`,
     `doctor` (which does its own fresh check), `--version` and `--help`."""
-    if argv and argv[0] in ("upgrade", "update", "doctor"):
+    if argv and argv[0] in ("upgrade", "update", "doctor", "gemini-cleanup"):
         return False
     for arg in argv:
         if arg == "--":
@@ -7038,6 +7348,8 @@ def main() -> int:
         return _upgrade_command(sys.argv[2:])
     if len(sys.argv) > 1 and sys.argv[1] == "recover":
         return _recover_command(sys.argv[2:])
+    if len(sys.argv) > 1 and sys.argv[1] == "gemini-cleanup":
+        return _gemini_cleanup_command(sys.argv[2:])
     argv = sys.argv[1:]
     animate_mode = bool(argv and argv[0] == "animate")
     if animate_mode:
@@ -7265,6 +7577,22 @@ def main() -> int:
              "skips the attempt.",
     )
     parser.add_argument(
+        "--gemini-state",
+        default=None,
+        metavar="FILE",
+        help="(gemini backend) keep the tab and the conversation this run "
+             "creates, and record them in FILE (with --session) so that "
+             "--gemini-continue can send a follow-up into it and "
+             "`image-use gemini-cleanup` can delete exactly it afterwards.",
+    )
+    parser.add_argument(
+        "--gemini-continue",
+        action="store_true",
+        help="(gemini backend) send the prompt as-is into the conversation "
+             "recorded in --gemini-state (same --session tab) instead of a new "
+             "chat; only an image from the new response is accepted.",
+    )
+    parser.add_argument(
         "--no-agy-yolo",
         dest="agy_yolo",
         action="store_false",
@@ -7429,7 +7757,9 @@ def main() -> int:
         _group_rank = {"character": 0, "style": 1, "composition": 2}
         _ordered_refs = sorted(_ordered_refs + _online_refs,
                                key=lambda r: _group_rank.get(r["group"], 1))
-    _kept_refs, _dropped_refs = _cap_refs(_ordered_refs, REF_ATTACH_CAP)
+    _ref_cap = (GEMINI_REF_ATTACH_CAP if getattr(args, "backend", None) == "gemini"
+                else REF_ATTACH_CAP)
+    _kept_refs, _dropped_refs = _cap_refs(_ordered_refs, _ref_cap)
     args.resolved_refs = [r["ref"] for r in _kept_refs]
     args.n_character_refs = sum(1 for r in _kept_refs if r["group"] == "character")
     args.n_style_refs = sum(1 for r in _kept_refs if r["group"] == "style")
@@ -7449,8 +7779,8 @@ def main() -> int:
         names = ", ".join(r["label"] for r in _dropped_refs)
         print(_fmt_progress(
             0.0,
-            f"warning: more than {REF_ATTACH_CAP} reference images resolved; "
-            f"attaching the first {REF_ATTACH_CAP} (character-first), dropped: "
+            f"warning: more than {_ref_cap} reference images resolved; "
+            f"attaching the first {_ref_cap} (character-first), dropped: "
             f"{names}"), file=sys.stderr)
 
     if progress:

@@ -6101,5 +6101,47 @@ class CodexRelayProvider(unittest.TestCase):
         self.assertNotIn('secret-rel', str(caught.exception))
 
 
+class GeminiKeptConversation(unittest.TestCase):
+    """The state file that lets a caller continue, then delete, only the
+    conversation its own run created."""
+
+    def test_path_parses_only_conversation_pages(self):
+        self.assertEqual(cig._gemini_path_conversation("/app/0123456789abcdef"),
+                         ("/app/0123456789abcdef", "0123456789abcdef"))
+        self.assertEqual(cig._gemini_path_conversation("/u/1/app/abcdef0123"),
+                         ("/u/1/app/abcdef0123", "abcdef0123"))
+        for bad in ("/app", "/app/", "/app/xyz", "/app/abc", "/gem/abcdef0123",
+                    "/app/abcdef0123/../x", "https://x/app/abcdef0123", None, 3):
+            self.assertIsNone(cig._gemini_path_conversation(bad), bad)
+
+    def test_state_round_trip_and_validation(self):
+        d = tempfile.mkdtemp()
+        try:
+            p = os.path.join(d, "state.json")
+            self.assertIsNone(cig._gemini_state_read(p, "storyloom-gweb-0a1b2c3d"))
+            cig._gemini_state_write(p, "storyloom-gweb-0a1b2c3d", None,
+                                    "/app/0123456789abcdef")
+            st = cig._gemini_state_read(p, "storyloom-gweb-0a1b2c3d")
+            self.assertEqual(st, {"session": "storyloom-gweb-0a1b2c3d", "profile": None,
+                                  "path": "/app/0123456789abcdef",
+                                  "conversation": "0123456789abcdef"})
+            # Another session's state is never honoured.
+            self.assertIsNone(cig._gemini_state_read(p, "storyloom-gweb-ffffffff"))
+            cig._gemini_state_write(p, "storyloom-gweb-0a1b2c3d", "Profile 2", None)
+            st = cig._gemini_state_read(p, "storyloom-gweb-0a1b2c3d")
+            self.assertEqual((st["profile"], st["conversation"]), ("Profile 2", None))
+            for raw in ('{"session":"storyloom-gweb-0a1b2c3d","path":"/app/zz"}',
+                        '{"session":"storyloom-gweb-0a1b2c3d","path":"/app/abcdef0123","profile":3}',
+                        '[1]', 'not json'):
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write(raw)
+                self.assertIsNone(cig._gemini_state_read(p, "storyloom-gweb-0a1b2c3d"), raw)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_new_images_are_scoped_to_new_responses(self):
+        self.assertIn("baseResp", cig._JS_GEMINI_STATE)
+
+
 if __name__ == "__main__":
     unittest.main()
