@@ -3475,15 +3475,17 @@ def _gemini_upload_references(ab, session, ref_paths, remaining, emit) -> None:
 
 
 def _gemini_submit(ab, session, composer, text, remaining, emit) -> None:
-    """Type into the composer and send.
+    """Paste into the composer and send.
 
-    `keyboard type` rather than `fill`: the composer is a Quill contenteditable
-    and a DOM-only mutation leaves the send button bound to empty state. Enter
-    submits reliably (verified over 8 runs); the localised send button is only a
-    fallback, since aria-label="Send" does not exist on a non-English UI.
+    `fill --stdin` replaces whatever is there (Gemini restores unsent drafts) and
+    inserts the text in one go with no key events. `keyboard type` managed about
+    18 characters a second, so long prompts hit the step timeout, and every
+    newline it typed was an Enter that sent a partial message.
     """
     _ab(ab, "click", composer, session=session, timeout=min(20.0, remaining()))
-    _ab(ab, "keyboard", "type", text, session=session, timeout=min(60.0, remaining()))
+    _ab(ab, "fill", composer, "--stdin", input_text=text,
+        session=session, timeout=min(60.0, remaining()))
+    time.sleep(0.5)
     empty_js = ("(() => { const e = document.querySelector(%s);"
                 " return JSON.stringify(!e || ((e.value !== undefined ? e.value : e.innerText) || '').trim().length===0); })()"
                 % json.dumps(composer))
@@ -3766,6 +3768,7 @@ def run_gemini(
     # we started from the blank new-chat page.
     started_blank = False
     submitted = False
+    sent = False
     try:
         if getattr(args, "gemini_image_tool", True):
             _gemini_enable_image_tool(ab, session, remaining, emit)
@@ -3803,6 +3806,7 @@ def run_gemini(
             started_blank = False
         submitted = True
         _gemini_submit(ab, session, chosen_composer, text, remaining, emit)
+        sent = True
         src = _gemini_poll(ab, session, baseline, deadline, remaining, emit)
         data, meta = _gemini_fetch(ab, session, src, remaining, emit)
         if meta.get("provenance") == "stripped":
@@ -3818,17 +3822,14 @@ def run_gemini(
     finally:
         keep = getattr(args, "keep_conversation", False) or args.keep_tab
         if submitted and not keep:
-            deleted = False
-            if started_blank:
-                try:
-                    conv_id = _gemini_conversation_id(ab, session)
-                except GatewayError:
-                    conv_id = None
-                if conv_id:
-                    deleted = _gemini_delete_conversation(ab, session, conv_id)
-            if deleted:
+            try:
+                conv_id = _gemini_conversation_id(ab, session)
+            except GatewayError:
+                conv_id = None
+            if (started_blank and conv_id
+                    and _gemini_delete_conversation(ab, session, conv_id)):
                 emit("conversation deleted")
-            else:
+            elif conv_id or sent:
                 print("warning: the Gemini conversation was not deleted",
                       file=sys.stderr)
         if not args.keep_tab:
