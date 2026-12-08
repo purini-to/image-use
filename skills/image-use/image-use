@@ -314,6 +314,7 @@ GEMINI_COMPOSER_SELECTORS = (
 # this first. The UI is localised, hence the per-language candidates.
 GEMINI_UPLOAD_MENU_SELECTORS = (
     'button[aria-label="上传和工具"]',
+    'button[aria-label="アップロードとツール"]',
     'button[aria-label*="Upload" i]',
     'button[aria-label*="ファイル"]',
 )
@@ -3410,7 +3411,7 @@ def _gemini_enable_image_tool(ab, session, remaining, emit) -> bool:
     # class names are not contractual, so text is the most durable handle.
     js = r"""(() => {
       const want = %s;
-      const b = [...document.querySelectorAll('button, [role=menuitem]')]
+      const b = [...document.querySelectorAll('button, [role^=menuitem]')]
         .find(e => want.includes((e.innerText || '').trim()));
       if (!b) return JSON.stringify(false);
       b.click();
@@ -3623,6 +3624,67 @@ def _gemini_fetch(ab, session, src, remaining, emit) -> tuple[bytes, JsonDict]:
     raise GatewayError(f"failed to read the generated image off the page: {last}")
 
 
+# The "conversation actions" button in the top bar acts on the open conversation
+# only, which is why deletion goes through it and never through the sidebar list.
+GEMINI_CONVERSATION_MENU_SELECTORS = (
+    'button[aria-label="会話アクションのメニューを開く"]',
+    'button[aria-label="Open menu for conversation actions"]',
+    'button[aria-label="打开对话操作菜单"]',
+)
+GEMINI_DELETE_LABELS = ("削除", "Delete", "删除")
+
+
+def _gemini_conversation_id(ab, session) -> str | None:
+    """Id of the open conversation, or None on the blank new-chat page."""
+    path = _ab_eval(ab, "JSON.stringify(location.pathname)", session=session,
+                    timeout=20.0)
+    m = re.fullmatch(r"(?:/u/\d+)?/app/([0-9a-f]{8,})/?", str(path))
+    return m.group(1) if m else None
+
+
+def _gemini_delete_conversation(ab, session, conv_id) -> bool:
+    """Delete exactly the conversation `conv_id`, which must be the open one.
+
+    Uses its own timeouts: the run's budget may already be spent. The open id is
+    re-checked right before the confirming click, so a navigation in between
+    cannot redirect the deletion to another conversation.
+    """
+    try:
+        if _gemini_conversation_id(ab, session) != conv_id:
+            return False
+        for sel in GEMINI_CONVERSATION_MENU_SELECTORS:
+            try:
+                _ab(ab, "click", sel, session=session, timeout=15.0)
+                break
+            except GatewayError:
+                continue
+        else:
+            return False
+        time.sleep(1.5)
+        _ab(ab, "click", '[data-test-id="delete-button"]', session=session,
+            timeout=15.0)
+        time.sleep(1.5)
+        if _gemini_conversation_id(ab, session) != conv_id:
+            return False
+        js = r"""(() => {
+          const want = %s;
+          const b = [...document.querySelectorAll('mat-dialog-container button, [role=dialog] button')]
+            .filter(e => want.includes((e.innerText || '').trim()));
+          if (b.length !== 1) return JSON.stringify(false);
+          b[0].click();
+          return JSON.stringify(true);
+        })()""" % json.dumps(list(GEMINI_DELETE_LABELS))
+        if not _ab_eval(ab, js, session=session, timeout=20.0):
+            return False
+        for _ in range(8):
+            time.sleep(1.0)
+            if _gemini_conversation_id(ab, session) != conv_id:
+                return True
+        return False
+    except GatewayError:
+        return False
+
+
 def run_gemini(
     args: argparse.Namespace, progress: bool, start: float,
     refs: list[str] | None = None,
@@ -3641,6 +3703,8 @@ def run_gemini(
     ab = _find_agent_browser()
     if ab is None:
         raise WebUnavailable(f"`chrome-use` is not installed — {_AB_INSTALL_HINT}")
+    # Gemini mounts several file inputs; take the first one instead of failing.
+    os.environ.setdefault("AGENT_BROWSER_STRICT_SELECTORS", "0")
     profile_scope = _parallel_profile_scope(args, "gemini")
     session = (args.session or
                (f"imagegen-gemini-{profile_scope}" if profile_scope
@@ -3698,6 +3762,10 @@ def run_gemini(
             + "\nPin the subscribed one with --profile / "
               "IMAGE_USE_GEMINI_PROFILE.")
 
+    # Only a conversation this run itself created may be deleted: remember whether
+    # we started from the blank new-chat page.
+    started_blank = False
+    submitted = False
     try:
         if getattr(args, "gemini_image_tool", True):
             _gemini_enable_image_tool(ab, session, remaining, emit)
@@ -3729,6 +3797,11 @@ def run_gemini(
         text = _build_gemini_text(args.gen_prompt, args.size,
                                   n_character_refs=n_char, n_style_refs=n_style,
                                   n_composition_refs=n_comp)
+        try:
+            started_blank = _gemini_conversation_id(ab, session) is None
+        except GatewayError:
+            started_blank = False
+        submitted = True
         _gemini_submit(ab, session, chosen_composer, text, remaining, emit)
         src = _gemini_poll(ab, session, baseline, deadline, remaining, emit)
         data, meta = _gemini_fetch(ab, session, src, remaining, emit)
@@ -3743,6 +3816,21 @@ def run_gemini(
                  "at the bottom-right")
         return data, meta
     finally:
+        keep = getattr(args, "keep_conversation", False) or args.keep_tab
+        if submitted and not keep:
+            deleted = False
+            if started_blank:
+                try:
+                    conv_id = _gemini_conversation_id(ab, session)
+                except GatewayError:
+                    conv_id = None
+                if conv_id:
+                    deleted = _gemini_delete_conversation(ab, session, conv_id)
+            if deleted:
+                emit("conversation deleted")
+            else:
+                print("warning: the Gemini conversation was not deleted",
+                      file=sys.stderr)
         if not args.keep_tab:
             _close()
 
@@ -7238,7 +7326,7 @@ def main() -> int:
         "--keep-conversation",
         action="store_true",
         default=_env_bool("IMAGE_USE_KEEP_CONVERSATION"),
-        help="(web backend) keep the ChatGPT conversation after generating. "
+        help="(web/gemini) keep the conversation after generating. "
              "Default: the conversation is DELETED so the run leaves no history "
              "(it's filed under the project only transiently). Also settable via "
              "IMAGE_USE_KEEP_CONVERSATION=1.",
