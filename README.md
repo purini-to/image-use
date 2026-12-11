@@ -93,6 +93,21 @@ canonical `Default` or `Profile N` identifier. Don't pass `--session` alongside
 this flag. A missing lock primitive or inaccessible profile lock fails instead
 of pretending the jobs are isolated.
 
+**Gemini runs up to 3 at once in the same profile.** The `gemini` backend
+gives each concurrent run its own tab (chrome-use sessions `imagegen-gemini`,
+`imagegen-gemini-tab2`, `imagegen-gemini-tab3`), so plain parallel calls no
+longer queue behind each other or share a composer. A 4th run waits for a free
+tab. `IMAGE_USE_GEMINI_CONCURRENCY=1` (or `2`) lowers the cap; `0` or anything
+above 3 still means 3. Pass `-o` per job so outputs can't collide, and don't
+give parallel runs the same `--session`:
+
+```bash
+image-use "red potion sprite"  --backend gemini --gemini-profile "Profile 3" -o potion.png &
+image-use "blue slime sprite"  --backend gemini --gemini-profile "Profile 3" -o slime.png &
+image-use "green herb sprite"  --backend gemini --gemini-profile "Profile 3" -o herb.png &
+wait
+```
+
 The same option works on the `gemini` backend
 (`--backend gemini --gemini-profile "Profile 3" --parallel-profiles`),
 which drives `gemini.google.com`, **not Google Flow**. This does not add a

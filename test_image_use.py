@@ -6101,5 +6101,177 @@ class CodexRelayProvider(unittest.TestCase):
         self.assertNotIn('secret-rel', str(caught.exception))
 
 
+
+class GeminiSameProfileTabs(unittest.TestCase):
+    """Parallel gemini runs in ONE Chrome profile get their own tab, max 3."""
+
+    def test_default_and_cap(self):
+        cases = {None: 3, "1": 1, "2": 2, "3": 3, "4": 3, "10": 3,
+                 "0": 3, "-1": 3, "junk": 3}
+        for raw, want in cases.items():
+            with self.subTest(env=raw):
+                env = {} if raw is None else {"IMAGE_USE_GEMINI_CONCURRENCY": raw}
+                with unittest.mock.patch.dict(os.environ, env, clear=False):
+                    if raw is None:
+                        os.environ.pop("IMAGE_USE_GEMINI_CONCURRENCY", None)
+                    self.assertEqual(cig._gemini_limit(), want)
+        self.assertEqual(cig.GEMINI_MAX_TABS, 3)
+
+    def test_each_concurrent_slot_has_its_own_index(self):
+        if not cig._HAVE_FILE_LOCK or cig.fcntl is None:
+            self.skipTest("needs flock semantics (per open file)")
+        kind = "test-gemini-tabs-%d" % os.getpid()
+        t0 = time.monotonic()
+        with cig._concurrency_slot(kind, 3, False, t0) as a:
+            with cig._concurrency_slot(kind, 3, False, t0) as b:
+                with cig._concurrency_slot(kind, 3, False, t0) as c:
+                    self.assertEqual(sorted([a, b, c]), [0, 1, 2])
+        # Released slots are handed out again from the lowest index.
+        with cig._concurrency_slot(kind, 3, False, t0) as again:
+            self.assertEqual(again, 0)
+
+    def test_ungated_slot_yields_none(self):
+        with cig._concurrency_slot("ungated", 0, False, time.monotonic()) as s:
+            self.assertIsNone(s)
+
+    def test_session_names_are_distinct_per_tab(self):
+        name = cig._gemini_session_name
+        # Slot 0 keeps the historical name so a lone run reuses its old tab.
+        self.assertEqual(name(None, 0), "imagegen-gemini")
+        self.assertEqual(name(None, None), "imagegen-gemini")
+        self.assertEqual(name(None, 1), "imagegen-gemini-tab2")
+        self.assertEqual(name(None, 2), "imagegen-gemini-tab3")
+        self.assertEqual(name("abc", 0), "imagegen-gemini-abc")
+        self.assertEqual(name("abc", 2), "imagegen-gemini-abc-tab3")
+        self.assertEqual(len({name(None, i) for i in range(3)}), 3)
+
+    def test_dispatch_hands_the_slot_index_to_run_gemini(self):
+        seen = {}
+
+        @contextmanager
+        def fake_slot(kind, limit, progress, start):
+            seen["kind"], seen["limit"] = kind, limit
+            yield 2
+
+        def fake_run(args, progress, start, refs=None, tab=None):
+            seen["tab"] = tab
+            return b"png", {}
+
+        args = argparse.Namespace(backend="gemini", resolved_refs=None, ref=None,
+                                  parallel_profiles=False, session=None)
+        with unittest.mock.patch.object(cig, "_validate_project_args"), \
+             unittest.mock.patch.object(cig, "_codex_only_options", return_value=[]), \
+             unittest.mock.patch.object(cig, "_concurrency_slot", fake_slot), \
+             unittest.mock.patch.object(cig, "_gemini_limit", return_value=3), \
+             unittest.mock.patch.object(cig, "run_gemini", fake_run):
+            cig._dispatch(args, False, 300.0, 0.0)
+        self.assertEqual(seen, {"kind": "gemini", "limit": 3, "tab": 2})
+
+    def test_run_gemini_drives_the_tab_it_was_given(self):
+        src = inspect.getsource(cig.run_gemini)
+        self.assertIn("_gemini_session_name(profile_scope, tab)", src)
+
+
+class GeminiJapaneseLimitWording(unittest.TestCase):
+    """The ja UI's limit / expiry wording is recognised, ordinary text is not."""
+
+    LIMITED = ("画像生成の上限に達しました。", "1 日の上限に達しています",
+               "しばらくしてからもう一度お試しください。",
+               "しばらくしてからお試しください",
+               "後でもう一度お試しください", "You've reached your limit",
+               "Please try again later", "请稍后再试")
+    NOT_LIMITED = ("上限なしで猫を描いて", "猫の絵を描いて", "制限について説明して",
+                   "もう一度描いて")
+    EXPIRED = ("Google AI Pro のサブスクリプションの有効期限が切れています",
+               "サブスクリプションは期限切れです", "プランが終了しました",
+               "Your subscription has expired", "订阅已到期")
+    NOT_EXPIRED = ("サブスクリプションを管理", "有効期限は 2027 年です",
+                   "プランをアップグレード")
+
+    def test_python_side(self):
+        lim = re.compile(cig.GEMINI_LIMITED_RE, re.I)
+        exp = re.compile(cig.GEMINI_EXPIRED_RE, re.I)
+        for t in self.LIMITED:
+            self.assertTrue(lim.search(t), t)
+        for t in self.NOT_LIMITED:
+            self.assertFalse(lim.search(t), t)
+        for t in self.EXPIRED:
+            self.assertTrue(exp.search(t), t)
+        for t in self.NOT_EXPIRED + self.NOT_LIMITED:
+            self.assertFalse(exp.search(t), t)
+
+    def test_templates_take_the_patterns(self):
+        comp = cig._JS_GEMINI_COMPOSER % (
+            json.dumps(list(cig.GEMINI_COMPOSER_SELECTORS)),
+            json.dumps(cig.GEMINI_EXPIRED_RE), json.dumps(cig.GEMINI_LIMITED_RE))
+        state = cig._JS_GEMINI_STATE % (
+            json.dumps([]), json.dumps(cig.GEMINI_IMG_SRC_RE),
+            json.dumps(cig.GEMINI_LIMITED_RE))
+        self.assertIn(json.dumps(cig.GEMINI_LIMITED_RE), comp)
+        self.assertIn(json.dumps(cig.GEMINI_EXPIRED_RE), comp)
+        self.assertIn(json.dumps(cig.GEMINI_LIMITED_RE), state)
+        self.assertNotIn("%s", comp)
+        self.assertNotIn("%s", state)
+
+
+@unittest.skipUnless(cig.shutil.which("node"), "Node is needed only to execute page-JS fixtures")
+class GeminiJapaneseLimitPageJS(unittest.TestCase):
+    """Run the real page scripts against a minimal fake Gemini page."""
+
+    HARNESS = r"""
+const [script, body, queries, composer] = JSON.parse(process.argv[1]);
+globalThis.document = {
+  body: {innerText: body},
+  querySelector: s => (composer && s === composer) ? {} : null,
+  querySelectorAll: s => {
+    if (s.includes('img')) return [];
+    if (s.startsWith('user-query')) return queries.map(q => ({innerText: q}));
+    return [];
+  },
+};
+process.stdout.write(eval(script));
+"""
+
+    def _run(self, script, body, queries=(), composer=None):
+        payload = json.dumps([script, body, list(queries), composer])
+        proc = subprocess.run([cig.shutil.which("node"), "-e", self.HARNESS, payload],
+                              text=True, encoding="utf-8", capture_output=True,
+                              timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout)
+
+    def _composer(self):
+        return cig._JS_GEMINI_COMPOSER % (
+            json.dumps(list(cig.GEMINI_COMPOSER_SELECTORS)),
+            json.dumps(cig.GEMINI_EXPIRED_RE), json.dumps(cig.GEMINI_LIMITED_RE))
+
+    def _state(self):
+        return cig._JS_GEMINI_STATE % (
+            json.dumps([]), json.dumps(cig.GEMINI_IMG_SRC_RE),
+            json.dumps(cig.GEMINI_LIMITED_RE))
+
+    def test_composer_page_detects_japanese_limit_and_expiry(self):
+        st = self._run(self._composer(), "画像生成の上限に達しました。明日もう一度お試しください。")
+        self.assertTrue(st["limited"])
+        st = self._run(self._composer(),
+                       "Google AI Pro のサブスクリプションの有効期限が切れています")
+        self.assertTrue(st["expired"])
+        st = self._run(self._composer(), "こんにちは、urainkyo さん",
+                       composer="rich-textarea .ql-editor")
+        self.assertFalse(st["limited"])
+        self.assertFalse(st["expired"])
+        self.assertEqual(st["composer"], "rich-textarea .ql-editor")
+
+    def test_state_ignores_the_users_own_prompt(self):
+        prompt = "上限に達しましたと書かれた看板の絵"
+        st = self._run(self._state(), "あなた\n" + prompt + "\nGemini\n画像です",
+                       queries=[prompt])
+        self.assertFalse(st["limited"])
+        st = self._run(self._state(),
+                       "あなた\n猫\nGemini\nしばらくしてからもう一度お試しください。",
+                       queries=["猫"])
+        self.assertTrue(st["limited"])
+
+
 if __name__ == "__main__":
     unittest.main()
