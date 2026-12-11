@@ -3334,11 +3334,15 @@ _JS_GEMINI_CANVAS = r"""(() => {
   } catch (e) { return JSON.stringify({ok: false, error: String(e)}); }
 })()"""
 
-_JS_GEMINI_UPLOADED = r"""(() => {
-  const t = document.body ? (document.body.innerText || '') : '';
-  return JSON.stringify(/图片已上传|image uploaded|已上传/i.test(t)
-    || [...document.querySelectorAll('img')]
-         .some(i => (i.currentSrc || i.src || '').startsWith('blob:')));
+# How many attachments the composer currently shows. Preview chips are the
+# direct signal; the blob thumbnails are the fallback (results already in a
+# conversation are blobs too, so those inside a turn are not counted).
+_JS_GEMINI_ATTACHED = r"""(() => {
+  const chips = document.querySelectorAll('uploader-file-preview').length;
+  const blobs = [...document.querySelectorAll('img')]
+    .filter(i => !i.closest('user-query, model-response')
+              && (i.currentSrc || i.src || '').startsWith('blob:')).length;
+  return JSON.stringify(Math.max(chips, blobs));
 })()"""
 
 
@@ -3522,17 +3526,27 @@ def _gemini_upload_references(ab, session, ref_paths, remaining, emit) -> None:
     if err is not None:
         raise err
 
-    for _ in range(15):
+    if not _gemini_attached(ab, session, len(ref_paths), remaining):
+        # Submitting without them would spend a generation on an image of the
+        # wrong person, so stop here.
+        raise GatewayError("the reference image(s) did not show up in Gemini's "
+                           "composer; nothing was submitted")
+    emit("reference attached")
+    time.sleep(2.0)  # let it finalise server-side before we send
+
+
+def _gemini_attached(ab, session, want: int, remaining, tries: int = 15) -> bool:
+    """True once the composer shows at least ``want`` attachments."""
+    for _ in range(tries):
         try:
-            if _ab_eval(ab, _JS_GEMINI_UPLOADED, session=session,
-                        timeout=min(10.0, remaining())):
-                emit("reference attached")
-                time.sleep(2.0)  # let it finalise server-side before we send
-                return
+            got = _ab_eval(ab, _JS_GEMINI_ATTACHED, session=session,
+                           timeout=min(10.0, remaining()))
+            if isinstance(got, int) and got >= want:
+                return True
         except GatewayError:
             pass
         time.sleep(1.0)
-    emit("warning: reference attachment not confirmed; submitting anyway")
+    return False
 
 
 def _gemini_submit(ab, session, composer, text, remaining, emit) -> None:
@@ -3565,6 +3579,7 @@ def _gemini_submit(ab, session, composer, text, remaining, emit) -> None:
             emit("submitted")
             return
         for sel in ('button[aria-label*="Send" i]', 'button[aria-label*="发送"]',
+                    'button[aria-label="プロンプトを送信"]',
                     "button.send-button"):
             try:
                 _ab(ab, "click", sel, session=session, timeout=min(15.0, remaining()))
@@ -4018,8 +4033,6 @@ def run_gemini(
             emit("conversation recorded")
 
     try:
-        if getattr(args, "gemini_image_tool", True):
-            _gemini_enable_image_tool(ab, session, remaining, emit)
         cleanups: list[str] = []
         if refs:
             paths = []
@@ -4036,6 +4049,12 @@ def run_gemini(
                         os.remove(c)
                     except Exception:
                         pass
+        # Gemini's image tool now opens a separate image page (seen 2026-12)
+        # where references cannot be attached: files set there are dropped, and
+        # ones attached before switching make the send button do nothing. So a
+        # run with references stays in the normal chat, which draws them fine.
+        if getattr(args, "gemini_image_tool", False) and not refs:
+            _gemini_enable_image_tool(ab, session, remaining, emit)
         # Baseline AFTER any upload: the reference thumbnail is itself a fresh
         # blob: <img>, so a baseline taken before it would let the poll return
         # the user's own reference as the "generated" image.
@@ -4113,16 +4132,8 @@ def _run_gemini_continue(args, ab, session, state_path, deadline, remaining, emi
         raise GatewayError("no kept Gemini conversation to continue")
     composer = _gemini_open_kept(ab, session, state, remaining, emit)
     emit("continuing the kept conversation")
-    # The image tool chip normally stays on after the first image; re-open the
-    # menu only when it is gone (opening it while on could toggle it off).
-    if getattr(args, "gemini_image_tool", True):
-        try:
-            on = bool(_ab_eval(ab, _JS_GEMINI_IMAGE_TOOL_ON, session=session,
-                               timeout=min(15.0, remaining())))
-        except GatewayError:
-            on = True
-        if not on:
-            _gemini_enable_image_tool(ab, session, remaining, emit)
+    # The image tool is not touched here: switching it on would leave this
+    # conversation for the image page.
     if refs:
         paths, cleanups = [], []
         for r in refs:
@@ -7679,14 +7690,20 @@ def main() -> int:
              "IMAGE_USE_GEMINI_PROFILE.",
     )
     parser.add_argument(
+        "--gemini-image-tool",
+        dest="gemini_image_tool",
+        action="store_true",
+        default=False,
+        help="(gemini backend) switch the composer to Gemini's image tool for "
+             "runs without references. Off by default: the tool now opens a "
+             "separate image page where, as of 2026-12, the prompt cannot be "
+             "sent.",
+    )
+    parser.add_argument(
         "--no-gemini-image-tool",
         dest="gemini_image_tool",
         action="store_false",
-        default=True,
-        help="(gemini backend) don't switch the composer to Gemini's dedicated "
-             "image tool (Nano Banana 2) — leave whatever chat model is "
-             "selected. Enabling the tool is best-effort already; this only "
-             "skips the attempt.",
+        help="(gemini backend) stay in the normal chat (the default).",
     )
     parser.add_argument(
         "--gemini-state",

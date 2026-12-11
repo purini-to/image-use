@@ -6458,5 +6458,67 @@ process.stdout.write(eval(script));
         self.assertEqual(st["last"], "blob:fixed")
 
 
+class GeminiAttachReferences(unittest.TestCase):
+    """A run with references stays in the normal chat (the image page cannot
+    take them), and never submits without all of them."""
+
+    def _upload(self, counts):
+        it = iter(counts)
+        with unittest.mock.patch.object(cig, "_ab", lambda *a, **k: ""), \
+             unittest.mock.patch.object(cig, "_ab_eval", lambda *a, **k: next(it, counts[-1])), \
+             unittest.mock.patch.object(cig.time, "sleep", lambda s: None):
+            cig._gemini_upload_references("ab", "s", ["a.png", "b.png"],
+                                          lambda: 30.0, lambda m: None)
+
+    def test_waits_until_every_reference_shows(self):
+        self._upload([0, 1, 2])
+
+    def test_partial_or_missing_attachment_is_an_error(self):
+        for counts in ([0], [1]):
+            with self.assertRaisesRegex(cig.GatewayError, "nothing was submitted"):
+                self._upload(counts)
+
+    def _run_until_submit(self, refs, image_tool=True):
+        calls = []
+
+        class Stop(Exception):
+            pass
+
+        def submit(*a, **k):
+            calls.append("submit")
+            raise Stop()
+
+        args = argparse.Namespace(
+            session="s", timeout=30, keep_tab=True, gemini_profile="relay",
+            profile=None, gemini_image_tool=image_tool, gemini_state=None,
+            gemini_continue=False, keep_conversation=True, gen_prompt="x",
+            size="1024x1024", parallel_profiles=False, ref=None, style_ref=None)
+        patches = {
+            "_find_agent_browser": lambda: "ab",
+            "_warn_if_chrome_use_old": lambda *a: None,
+            "_ab": lambda *a, **k: "",
+            "_ab_eval": lambda *a, **k: [],
+            "_gemini_wait_composer": lambda *a, **k: "composer",
+            "_resolve_ref_path": lambda r: (r, None),
+            "_gemini_upload_references": lambda *a: calls.append("upload"),
+            "_gemini_enable_image_tool": lambda *a: calls.append("tool"),
+            "_ref_counts": lambda *a: (1, 0, 0),
+            "_build_gemini_text": lambda *a, **k: "x",
+            "_gemini_conversation_id": lambda *a: None,
+            "_gemini_submit": submit,
+        }
+        with unittest.mock.patch.multiple(cig, **patches):
+            with self.assertRaises(Stop):
+                cig.run_gemini(args, False, 0.0, refs=refs)
+        return calls
+
+    def test_references_are_sent_without_the_image_tool(self):
+        self.assertEqual(self._run_until_submit(["a.png"]), ["upload", "submit"])
+
+    def test_image_tool_is_only_for_text_only_runs_that_ask_for_it(self):
+        self.assertEqual(self._run_until_submit([]), ["tool", "submit"])
+        self.assertEqual(self._run_until_submit([], image_tool=False), ["submit"])
+
+
 if __name__ == "__main__":
     unittest.main()
