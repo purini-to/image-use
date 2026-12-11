@@ -101,6 +101,24 @@ job's input/output mapping, and check the returned files. Concurrent browser
 sessions still depend on the connected `chrome-use` version and actual web
 service rate limits; this is account isolation, not a guaranteed throughput.
 
+**Gemini: up to 3 tabs per pinned profile.** When the `gemini` backend is
+pinned to a canonical profile (`--gemini-profile "Profile 3"`, or `Default`),
+up to 3 runs on that profile go at once, each in its own tab (chrome-use
+sessions `imagegen-gemini-<id>`, `-tab2`, `-tab3`); a 4th waits for a free tab.
+This needs no flag, and flagged and unflagged runs on one profile share the
+same 3 tabs. `IMAGE_USE_GEMINI_CONCURRENCY=1` (or `2`) lowers the cap; `0` or
+anything above 3 still means 3. Unpinned runs (`auto`, `relay`, display-name
+aliases, paths) stay one at a time, as before, because which account they land
+on isn't known in advance; so does a run given an explicit `--session`, since
+that names a single tab. Pass `-o` per job so outputs can't collide:
+
+```bash
+image-use "red potion sprite"  --backend gemini --gemini-profile "Profile 3" -o potion.png &
+image-use "blue slime sprite"  --backend gemini --gemini-profile "Profile 3" -o slime.png &
+image-use "green herb sprite"  --backend gemini --gemini-profile "Profile 3" -o herb.png &
+wait
+```
+
 ## Usage
 
 ```bash

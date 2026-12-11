@@ -327,6 +327,22 @@ GEMINI_UPLOAD_SELECTORS = ("input[type=file]",)
 # the prompt is answered by whatever chat model is selected (seen: Flash-Lite).
 GEMINI_IMAGE_TOOL_LABELS = ("制作图片", "Create image", "Create images",
                             "画像を作成")
+# Page wording that means "this account can't generate right now" / "this
+# subscription is over". The UI is localised, so each language needs its own
+# phrasing (English, zh-CN, ja). Matched case-insensitively against page text
+# in the browser (JS RegExp) — keep to syntax JS and Python `re` share, which
+# the tests rely on. The Japanese phrases are Gemini's usual wording for
+# "you've reached your limit" and "please try again later"; they are kept
+# specific (whole phrases, not a bare 上限) so ordinary page text can't trip them.
+GEMINI_LIMITED_RE = (
+    r"reached your limit|try again later|请稍后再试"
+    r"|上限に達しました|上限に達しています"
+    r"|しばらくしてから(もう一度)?お試しください|後でもう一度お試しください")
+GEMINI_EXPIRED_RE = (
+    r"订阅已到期|subscription (has )?expired"
+    r"|(サブスクリプション|メンバーシップ|Google AI (Plus|Pro|Ultra))[^。\n]{0,20}"
+    r"(有効期限が切れました|有効期限が切れています|期限切れです"
+    r"|期限切れになりました|終了しました)")
 # Antigravity CLI. Headless runs need permission pre-approval; without it the
 # run dies with "a tool required the command permission that headless mode
 # cannot prompt for".
@@ -2209,8 +2225,27 @@ def _backend_limit(kind: str, default: int) -> int:
 #   codex — independent HTTP POSTs; measured fine at 4 concurrent on a Plus
 #           account (no 429s, no serialization). Cap it anyway so an agent
 #           fanning out a big batch can't trip the per-account limiter.
+#   gemini — gemini.google.com, one TAB per concurrent run within a Chrome
+#           profile (each slot drives its own chrome-use session, so two runs
+#           never type into the same composer). Capped at GEMINI_MAX_TABS so a
+#           big fan-out can't open a wall of tabs on one Google account.
 WEB_CONCURRENCY_DEFAULT = 1
 CODEX_CONCURRENCY_DEFAULT = 4
+GEMINI_CONCURRENCY_DEFAULT = 3
+GEMINI_MAX_TABS = 3
+
+
+def _gemini_limit() -> int:
+    """Gemini tab cap per Chrome profile, via IMAGE_USE_GEMINI_CONCURRENCY.
+
+    Unlike the other backends, 0/negative ("unlimited") and anything above
+    GEMINI_MAX_TABS are clamped to the cap: every slot is a real browser tab,
+    and the per-slot session name is what keeps parallel runs from sharing one.
+    """
+    n = _backend_limit("gemini", GEMINI_CONCURRENCY_DEFAULT)
+    if n <= 0 or n > GEMINI_MAX_TABS:
+        return GEMINI_MAX_TABS
+    return n
 
 # The codex/responses image path needs a *driver* model that reads the prompt and
 # calls the `image_generation` tool — the picture itself is rendered by the
@@ -2263,7 +2298,7 @@ def _unlock(f) -> None:
 
 
 @contextmanager
-def _concurrency_slot(kind: str, limit: int, progress: bool, start: float) -> "Iterator[None]":
+def _concurrency_slot(kind: str, limit: int, progress: bool, start: float) -> "Iterator[int | None]":
     """Cross-process counting semaphore: at most ``limit`` concurrent runs.
 
     Implemented as ``limit`` flock slot files in the temp dir — a run holds
@@ -2273,12 +2308,16 @@ def _concurrency_slot(kind: str, limit: int, progress: bool, start: float) -> "I
     kernel releases a slot when its holder dies, so a crash can't wedge the
     queue. ``limit <= 0`` disables the gate entirely, as does a platform with
     no file-locking primitive at all (see :data:`_HAVE_FILE_LOCK`).
+
+    Yields the index (0-based) of the slot held, or None when ungated, so a
+    caller can give each concurrent run its own browser tab.
     """
     if limit <= 0 or not _HAVE_FILE_LOCK:
-        yield
+        yield None
         return
     base = tempfile.gettempdir()
     slot = None
+    slot_index: int | None = None
     announced = False
     try:
         while slot is None:
@@ -2290,6 +2329,7 @@ def _concurrency_slot(kind: str, limit: int, progress: bool, start: float) -> "I
                 f = open(os.path.join(base, f"chatgpt-imagegen-{kind}-{i}.lock"), "a+")
                 if _try_lock(f):
                     slot = f
+                    slot_index = i
                     break
                 f.close()
             else:
@@ -2302,7 +2342,7 @@ def _concurrency_slot(kind: str, limit: int, progress: bool, start: float) -> "I
                         file=sys.stderr,
                     )
                 time.sleep(0.5)
-        yield
+        yield slot_index
     finally:
         if slot is not None:
             _unlock(slot)
@@ -3210,9 +3250,12 @@ _JS_GEMINI_COMPOSER = r"""(() => {
     composer: found,
     // No composer AND a sign-in prompt = a login wall, not a slow app boot.
     signin: !found && /sign in|登录|ログイン/i.test(t),
-    // Seen live: an expired Google AI subscription renders this and no composer.
-    expired: /订阅已到期|subscription (has )?expired/i.test(t),
-    limited: /reached your limit|try again later|请稍后再试/i.test(t),
+    // Seen live: an expired Google AI subscription renders this and no
+    // composer. Both notices only count when there is NO composer: with one
+    // the page is usable, and sidebar titles or a "renews soon" banner must
+    // not stop a run that could still succeed.
+    expired: !found && new RegExp(%s, 'i').test(t),
+    limited: !found && new RegExp(%s, 'i').test(t),
   });
 })()"""
 
@@ -3226,8 +3269,8 @@ _JS_GEMINI_STATE = r"""(() => {
   const seen = new Set(%s);
   const re = new RegExp(%s);
   // Responses already on the page before this run's prompt (a continued
-  // conversation). When > 0, only images inside LATER responses count, so an
-  // earlier result re-rendered under a new src is never taken for the new one.
+  // conversation). Only answers after them belong to this run, so an earlier
+  // result re-rendered under a new src is never taken for the new one.
   const baseResp = %d;
   const stop = !!document.querySelector(
     'button[aria-label*="Stop" i], button[aria-label*="停止"]');
@@ -3237,18 +3280,27 @@ _JS_GEMINI_STATE = r"""(() => {
   document.querySelectorAll('user-query img, [class*="user-query"] img')
     .forEach(i => { const s = i.currentSrc || i.src; if (s) userSrcs.add(s); });
   const resp = document.querySelectorAll('model-response');
-  const pool = baseResp > 0
-    ? [...resp].slice(baseResp).flatMap(r => [...r.querySelectorAll('img')])
-    : [...document.querySelectorAll('img')];
-  const fresh = pool
+  const last = resp.length > baseResp ? resp[resp.length - 1] : null;
+  // Look for the result inside THIS tab's latest answer, not page-wide:
+  // up to three tabs on one account generate at once, and a thumbnail of
+  // another tab's image elsewhere on the page (sidebar, recents) must never
+  // be taken for ours. Page-wide only before any answer exists at all, and
+  // never in a continued conversation (its earlier results are on the page).
+  const scope = last || (baseResp > 0 ? null : document);
+  const fresh = (scope ? [...scope.querySelectorAll('img')] : [])
     .map(i => i.currentSrc || i.src)
     .filter(s => s && re.test(s) && !seen.has(s) && !userSrcs.has(s));
-  const last = resp[resp.length - 1];
-  const t = document.body ? (document.body.innerText || '') : '';
+  // Limit wording is read from Gemini's own answer and its notices only —
+  // never the user's prompt or the sidebar (titled after prompts), which can
+  // contain "上限に達しました" / "try again later" as ordinary words.
+  let t = last ? (last.innerText || '') : '';
+  document.querySelectorAll('[role="alert"], [role="alertdialog"], '
+      + '[role="dialog"], mat-snack-bar-container, snack-bar-container')
+    .forEach(n => { t += '\n' + (n.innerText || ''); });
   return JSON.stringify({
     stop, last: fresh[fresh.length - 1] || null,
     answered: resp.length > baseResp,
-    limited: /reached your limit|try again later|请稍后再试/i.test(t),
+    limited: new RegExp(%s, 'i').test(t),
     atext: last ? (last.innerText || '').trim().slice(0, 240) : '',
   });
 })()"""
@@ -3360,7 +3412,9 @@ def _build_gemini_text(prompt: str, size: str,
 
 def _gemini_wait_composer(ab: str, session: str, remaining, tries: int = 20) -> str:
     """Poll until Gemini's composer exists; return the selector that matched."""
-    js = _JS_GEMINI_COMPOSER % json.dumps(list(GEMINI_COMPOSER_SELECTORS))
+    js = _JS_GEMINI_COMPOSER % (json.dumps(list(GEMINI_COMPOSER_SELECTORS)),
+                                json.dumps(GEMINI_EXPIRED_RE),
+                                json.dumps(GEMINI_LIMITED_RE))
     for _ in range(tries):
         try:
             st = _ab_eval(ab, js, session=session, timeout=min(20.0, remaining()))
@@ -3532,7 +3586,7 @@ def _gemini_poll(ab, session, baseline, deadline, remaining, emit,
     (a continued conversation); ``on_tick`` runs once per poll (best-effort).
     """
     js = _JS_GEMINI_STATE % (json.dumps(baseline), json.dumps(GEMINI_IMG_SRC_RE),
-                             int(base_responses))
+                             int(base_responses), json.dumps(GEMINI_LIMITED_RE))
     stable = None
     idle = 0
     phase = ""
@@ -3550,11 +3604,15 @@ def _gemini_poll(ab, session, baseline, deadline, remaining, emit,
             continue
         if not isinstance(st, dict):
             continue
-        if st.get("limited"):
+        # A fresh image wins over limit wording: the answer may quote the
+        # prompt, and an image that was produced must not be thrown away.
+        if st.get("limited") and not st.get("stop") and not st.get("last"):
             # Post-submit: a plain GatewayError on purpose, so nothing silently
             # retries elsewhere after the prompt has already been spent.
-            raise GatewayError("gemini.google.com rate-limited this account "
-                               "mid-generation; the prompt was already submitted")
+            raise GatewayError("gemini.google.com refused mid-generation "
+                               "(usage limit, or a temporary error asking to "
+                               "try again later); the prompt was already "
+                               "submitted")
         if st.get("stop"):
             if phase != "generating":
                 phase = "generating"
@@ -3800,9 +3858,63 @@ def _gemini_delete_conversation(ab, session, conv_id) -> bool:
         return False
 
 
+def _gemini_profile_scope(args: argparse.Namespace) -> str | None:
+    """Stable lane id for a gemini run pinned to one canonical Chrome profile.
+
+    `--parallel-profiles` validates and returns it (raising on bad input).
+    Without the flag, a profile given as Chrome's canonical `Default` /
+    `Profile N` gets the SAME id, so flagged and unflagged runs on one profile
+    share one tab pool and can never add up to more than GEMINI_MAX_TABS tabs.
+    auto / relay / display-name aliases / paths get None: which account they
+    land on is not known in advance, so they stay on the legacy serial lane.
+    """
+    scope = _parallel_profile_scope(args, "gemini")
+    if scope is not None:
+        return scope
+    if getattr(args, "session", None) or not _HAVE_FILE_LOCK:
+        return None
+    profile = (getattr(args, "gemini_profile", None)
+               or getattr(args, "profile", None) or "").strip()
+    if not re.fullmatch(r"(?:Default|Profile [1-9][0-9]*)", profile):
+        return None
+    return hashlib.sha256(f"gemini\0{profile}".encode("utf-8")).hexdigest()[:16]
+
+
+def _gemini_lane(args: argparse.Namespace) -> tuple[str, int, str | None]:
+    """(slot kind, slot limit, profile scope) for one gemini run.
+
+    * explicit --session → one run at a time per session name: a caller-chosen
+      session is a single tab, so parallel runs must not share it.
+    * pinned canonical profile → up to GEMINI_MAX_TABS runs, one tab each.
+    * anything else (auto, relay, aliases) → the legacy machine-wide serial
+      lane, as before tabs were split.
+    """
+    session = getattr(args, "session", None)
+    if session:
+        digest = hashlib.sha256(session.encode("utf-8")).hexdigest()[:16]
+        return f"gemini-sess-{digest}", 1, None
+    scope = _gemini_profile_scope(args)
+    if scope is not None:
+        return f"gemini-{scope}", _gemini_limit(), scope
+    return "gemini", 1, None
+
+
+def _gemini_session_name(profile_scope: str | None, tab: int | None) -> str:
+    """chrome-use session (= browser tab) for one gemini run.
+
+    Slot 0 keeps the historical name, so a lone run reuses the same tab as
+    before; slots 1 and 2 get their own tab. That is what makes parallel runs
+    in ONE Chrome profile safe: with a shared name they would type into the
+    same composer and close each other's tab.
+    """
+    base = (f"imagegen-gemini-{profile_scope}" if profile_scope
+            else "imagegen-gemini")
+    return base if not tab else f"{base}-tab{tab + 1}"
+
+
 def run_gemini(
     args: argparse.Namespace, progress: bool, start: float,
-    refs: list[str] | None = None,
+    refs: list[str] | None = None, tab: int | None = None,
 ) -> tuple[bytes, JsonDict]:
     """Generate an image by driving the user's logged-in Gemini browser.
 
@@ -3820,10 +3932,10 @@ def run_gemini(
         raise WebUnavailable(f"`chrome-use` is not installed — {_AB_INSTALL_HINT}")
     # Gemini mounts several file inputs; take the first one instead of failing.
     os.environ.setdefault("AGENT_BROWSER_STRICT_SELECTORS", "0")
-    profile_scope = _parallel_profile_scope(args, "gemini")
-    session = (args.session or
-               (f"imagegen-gemini-{profile_scope}" if profile_scope
-                else "imagegen-gemini"))
+    profile_scope = _gemini_profile_scope(args)
+    # `tab` is the concurrency slot this run holds (see _dispatch): each
+    # concurrent run in a profile drives its own tab, at most GEMINI_MAX_TABS.
+    session = args.session or _gemini_session_name(profile_scope, tab)
     deadline = time.monotonic() + args.timeout
 
     def emit(msg: str) -> None:
@@ -4988,11 +5100,9 @@ def _dispatch(
 
     if args.backend == "gemini":
         try:
-            scope = _parallel_profile_scope(args, "gemini")
-            limit = _backend_limit("gemini", WEB_CONCURRENCY_DEFAULT)
-            slot_kind = f"gemini-{scope}" if scope else "gemini"
-            with _concurrency_slot(slot_kind, limit, progress, start):
-                return run_gemini(args, progress, start, refs=refs)
+            slot_kind, limit, _scope = _gemini_lane(args)
+            with _concurrency_slot(slot_kind, limit, progress, start) as tab:
+                return run_gemini(args, progress, start, refs=refs, tab=tab)
         except GatewayError as e:
             sys.exit(str(e))
 
@@ -7554,7 +7664,9 @@ def main() -> int:
         action="store_true",
         help="(web/gemini) opt in to simultaneous runs across different Chrome "
              "profiles. Requires --backend web|gemini and an explicit canonical "
-             "--profile (e.g. 'Profile 1'); same-profile runs remain serialized. "
+             "--profile (e.g. 'Profile 1'); same-profile runs remain serialized "
+             "on web. On gemini a pinned canonical profile already uses up to "
+             "3 tabs, flag or not. "
              "Default uses the existing shared lock/session.",
     )
     parser.add_argument(
@@ -7604,8 +7716,11 @@ def main() -> int:
     parser.add_argument(
         "--session",
         default=None,
-        help="(web backend) chrome-use session name to reuse a Chrome tab "
-             "group across runs (default: imagegen-<pid>).",
+        help="(web/gemini backends) chrome-use session name to reuse a Chrome "
+             "tab group across runs (default: imagegen-<pid> on web; on "
+             "gemini imagegen-gemini, or imagegen-gemini-<id>[-tabN] for a "
+             "pinned canonical profile). On gemini, runs sharing one --session "
+             "name queue one at a time, since it names a single tab.",
     )
     parser.add_argument(
         "--project",
